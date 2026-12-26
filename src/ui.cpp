@@ -37,13 +37,21 @@ enum : int {
     kIdSysProxy,
 };
 
-// Context menu commands, returned by TrackPopupMenu rather than WM_COMMAND.
+// Server context menu commands, returned by TrackPopupMenu rather than WM_COMMAND.
 enum : int {
     kMenuConnect = 1,
     kMenuPing,
     kMenuCopyLink,
     kMenuCopyAddress,
     kMenuDelete,
+};
+
+// Subscription group header context menu commands.
+enum : int {
+    kGroupRefresh = 1,
+    kGroupCopyUrl,
+    kGroupPing,
+    kGroupDelete,
 };
 
 // kMsgFetchDone and kMsgPingDone carry heap results from the fetch and ping
@@ -61,11 +69,15 @@ constexpr int kPingTimeoutMs = 2000;
 struct FetchResult {
     std::wstring error;
     std::vector<Server> servers;
+    std::string title;
+    std::string description;
+    std::string url; // normalized UTF-8
+    int subId = 0;   // 0 for Add, otherwise the subscription being refreshed
 };
 
 struct PingResult {
     std::vector<int> ms;
-    int index = -1; // -1 for the Ping button (all servers), otherwise one row
+    std::vector<int> indices; // empty for the Ping button (all rows), otherwise row for each ms
 };
 
 // Single window, so all UI state lives in one global. settings mirrors the
@@ -81,7 +93,9 @@ struct App {
     HWND tunChk = nullptr;
     HWND proxyChk = nullptr;
 
+    std::vector<Subscription> subs;
     std::vector<Server> servers;
+    int nextSubId = 1;
     int active = -1;
     Settings settings;
     bool fetching = false;
@@ -121,6 +135,30 @@ void SyncModeControls() {
     EnableWindow(g.proxyChk, !g.settings.tun);
 }
 
+Subscription* FindSubscription(int id) {
+    for (Subscription& sub : g.subs) {
+        if (sub.id == id) return &sub;
+    }
+    return nullptr;
+}
+
+bool HasServersFor(int subId) {
+    return std::any_of(g.servers.begin(), g.servers.end(), [&](const Server& s) { return s.sub == subId; });
+}
+
+void DropEmptySubscription(int subId) {
+    if (HasServersFor(subId)) return;
+    g.subs.erase(std::remove_if(g.subs.begin(), g.subs.end(), [&](const Subscription& sub) { return sub.id == subId; }),
+                 g.subs.end());
+}
+
+std::wstring SubscriptionHeader(const Subscription& sub) {
+    std::wstring title = Utf8ToWide(sub.title);
+    if (title.empty()) title = Utf8ToWide(sub.url);
+    if (!sub.description.empty()) title += L"  \u2014  " + Utf8ToWide(sub.description);
+    return title;
+}
+
 std::wstring PingText(int ms) {
     if (ms < 0) return L"timeout";
     return std::to_wstring(ms) + L" ms";
@@ -132,6 +170,17 @@ std::wstring PingText(int ms) {
 // because the index does not change.
 void PopulateList() {
     ListView_DeleteAllItems(g.list);
+    SendMessageW(g.list, LVM_REMOVEALLGROUPS, 0, 0);
+    for (const Subscription& sub : g.subs) {
+        if (!HasServersFor(sub.id)) continue;
+        std::wstring header = SubscriptionHeader(sub);
+        LVGROUP group{};
+        group.cbSize = sizeof(group);
+        group.mask = LVGF_HEADER | LVGF_GROUPID;
+        group.pszHeader = header.data();
+        group.iGroupId = sub.id;
+        ListView_InsertGroup(g.list, -1, &group);
+    }
     for (size_t i = 0; i < g.servers.size(); ++i) {
         const Server& s = g.servers[i];
         std::wstring name = Utf8ToWide(s.name);
@@ -139,8 +188,9 @@ void PopulateList() {
         std::wstring addr = Utf8ToWide(s.host) + L":" + std::to_wstring(s.port);
 
         LVITEMW item{};
-        item.mask = LVIF_TEXT;
+        item.mask = LVIF_TEXT | LVIF_GROUPID;
         item.iItem = static_cast<int>(i);
+        item.iGroupId = s.sub;
         item.pszText = name.data();
         ListView_InsertItem(g.list, &item);
         ListView_SetItemText(g.list, static_cast<int>(i), 1, type.data());
@@ -182,7 +232,7 @@ bool LaunchElevated() {
 void StartCore() {
     if (g.running) StopCore();
     if (g.settings.tun && !IsElevated()) {
-        SaveState(g.servers, g.active, g.settings);
+        SaveState(g.subs, g.servers, g.active, g.settings);
         if (LaunchElevated())
             PostMessageW(g.hwnd, WM_CLOSE, 0, 0);
         else
@@ -215,7 +265,7 @@ void StartCore() {
 void ApplySelection(int index) {
     if (index < 0 || index == g.active || index >= static_cast<int>(g.servers.size())) return;
     g.active = index;
-    SaveState(g.servers, g.active, g.settings);
+    SaveState(g.subs, g.servers, g.active, g.settings);
     if (g.running) StartCore();
 }
 
@@ -225,6 +275,26 @@ void UpdateBusy() {
     EnableWindow(g.edit, idle);
     EnableWindow(g.addBtn, idle);
     EnableWindow(g.pingBtn, idle);
+}
+
+void StartFetch(const std::wstring& url, int subId) {
+    g.fetching = true;
+    UpdateBusy();
+    SetStatus(subId != 0 ? L"Refreshing subscription..." : L"Loading subscription...");
+
+    // WinHTTP blocks, so the fetch runs on a worker thread and reports back by
+    // PostMessage. The UI thread stays responsive while the panel is slow.
+    HWND hwnd = g.hwnd;
+    std::string urlUtf8 = Utf8FromWide(url);
+    g.worker = std::thread([hwnd, url, urlUtf8, subId]() {
+        auto* result = new FetchResult;
+        std::string body;
+        result->error = FetchUrl(url, body, result->title, result->description);
+        if (result->error.empty()) result->servers = ParseSubscription(body);
+        result->url = urlUtf8;
+        result->subId = subId;
+        PostMessageW(hwnd, kMsgFetchDone, 0, reinterpret_cast<LPARAM>(result));
+    });
 }
 
 void OnAdd() {
@@ -240,21 +310,14 @@ void OnAdd() {
     }
     // A bare host is a common paste; panels are https by default.
     if (url.find(L"://") == std::wstring::npos) url = L"https://" + url;
+    StartFetch(url, 0);
+}
 
-    g.fetching = true;
-    UpdateBusy();
-    SetStatus(L"Loading subscription...");
-
-    // WinHTTP blocks, so the fetch runs on a worker thread and reports back by
-    // PostMessage. The UI thread stays responsive while the panel is slow.
-    HWND hwnd = g.hwnd;
-    g.worker = std::thread([hwnd, url]() {
-        auto* result = new FetchResult;
-        std::string body;
-        result->error = FetchUrl(url, body);
-        if (result->error.empty()) result->servers = ParseSubscription(body);
-        PostMessageW(hwnd, kMsgFetchDone, 0, reinterpret_cast<LPARAM>(result));
-    });
+void OnRefresh(int subId) {
+    if (g.fetching || g.pinging) return;
+    Subscription* sub = FindSubscription(subId);
+    if (!sub || sub->url.empty()) return;
+    StartFetch(Utf8ToWide(sub->url), subId);
 }
 
 // Runs on the UI thread. Joins the finished worker before touching the list,
@@ -274,25 +337,142 @@ void OnFetchDone(FetchResult* raw) {
         return;
     }
 
-    // Re-importing the same subscription must not duplicate rows: compare by the
-    // original link, which is what we persist.
-    int added = 0;
-    for (Server& s : result->servers) {
-        bool dup = std::any_of(g.servers.begin(), g.servers.end(),
-                               [&](const Server& existing) { return existing.link == s.link; });
-        if (!dup) {
-            g.servers.push_back(std::move(s));
-            ++added;
+    if (result->subId != 0) {
+        // Refresh replaces the servers of one subscription. Servers that also
+        // exist in other subscriptions stay there and are not duplicated.
+        Subscription* sub = FindSubscription(result->subId);
+        if (!sub) return;
+        int subId = sub->id;
+        bool hadActive = g.active >= 0 && g.active < static_cast<int>(g.servers.size());
+        int oldActive = g.active;
+        std::string oldLink = hadActive ? g.servers[g.active].link : std::string();
+
+        if (!result->title.empty()) sub->title = result->title;
+        sub->description = result->description;
+
+        std::vector<Server> fresh;
+        for (Server& s : result->servers) {
+            bool dup = std::any_of(fresh.begin(), fresh.end(),
+                                   [&](const Server& existing) { return existing.link == s.link; }) ||
+                       std::any_of(g.servers.begin(), g.servers.end(), [&](const Server& existing) {
+                           return existing.sub != subId && existing.link == s.link;
+                       });
+            if (dup) continue;
+            for (const Server& old : g.servers) {
+                if (old.sub == subId && old.link == s.link) {
+                    s.ping = old.ping;
+                    break;
+                }
+            }
+            fresh.push_back(std::move(s));
         }
-    }
-    if (added == 0) {
-        SetStatus(L"No new servers");
+        if (fresh.empty()) {
+            SetStatus(L"No servers found in the subscription");
+            return;
+        }
+
+        g.servers.erase(std::remove_if(g.servers.begin(), g.servers.end(),
+                                       [&](const Server& s) { return s.sub == subId; }),
+                        g.servers.end());
+        for (Server& s : fresh) {
+            s.sub = subId;
+            g.servers.push_back(std::move(s));
+        }
+
+        int newActive = -1;
+        if (hadActive) {
+            for (size_t i = 0; i < g.servers.size(); ++i) {
+                if (g.servers[i].link == oldLink) {
+                    newActive = static_cast<int>(i);
+                    break;
+                }
+            }
+            if (newActive < 0 && !g.servers.empty())
+                newActive = std::min(oldActive, static_cast<int>(g.servers.size()) - 1);
+        }
+        g.active = newActive;
+        std::string newLink = g.active >= 0 ? g.servers[g.active].link : std::string();
+        SaveState(g.subs, g.servers, g.active, g.settings);
+        PopulateList();
+        if (g.running && oldLink != newLink) {
+            if (g.active < 0) {
+                StopCore();
+                SetStatus(L"Disconnected");
+            } else {
+                StartCore();
+            }
+        } else {
+            SetStatus(L"Refreshed \"" + Utf8ToWide(sub->title) + L"\", total " +
+                      std::to_wstring(g.servers.size()));
+        }
         return;
     }
+
+    // Re-importing the same subscription must not duplicate groups or rows:
+    // groups are matched by URL, servers by the original link.
+    auto existing = std::find_if(g.subs.begin(), g.subs.end(),
+                                 [&](const Subscription& sub) { return sub.url == result->url; });
+    std::vector<Server> added;
+    for (Server& s : result->servers) {
+        bool dup = std::any_of(g.servers.begin(), g.servers.end(),
+                               [&](const Server& existingServer) { return existingServer.link == s.link; }) ||
+                   std::any_of(added.begin(), added.end(),
+                               [&](const Server& existingServer) { return existingServer.link == s.link; });
+        if (!dup) added.push_back(std::move(s));
+    }
+
+    if (existing != g.subs.end()) {
+        if (!result->title.empty()) existing->title = result->title;
+        existing->description = result->description;
+    }
+    if (added.empty()) {
+        if (existing != g.subs.end()) {
+            SaveState(g.subs, g.servers, g.active, g.settings);
+            PopulateList();
+            SetStatus(L"Subscription is up to date");
+        } else {
+            SetStatus(L"No new servers");
+        }
+        return;
+    }
+
+    Subscription* target = nullptr;
+    if (existing != g.subs.end()) {
+        target = &*existing;
+    } else {
+        Subscription sub;
+        sub.id = g.nextSubId++;
+        sub.url = result->url;
+        sub.title = result->title.empty() ? result->url : result->title;
+        sub.description = result->description;
+        g.subs.push_back(std::move(sub));
+        target = &g.subs.back();
+    }
+    int subId = target->id;
+    for (Server& s : added) {
+        s.sub = subId;
+        g.servers.push_back(std::move(s));
+    }
     if (g.active < 0) g.active = 0;
-    SaveState(g.servers, g.active, g.settings);
+    SaveState(g.subs, g.servers, g.active, g.settings);
     PopulateList();
-    SetStatus(L"Added " + std::to_wstring(added) + L", total " + std::to_wstring(g.servers.size()));
+    SetStatus(L"Added " + std::to_wstring(added.size()) + L" to \"" + Utf8ToWide(target->title) + L"\", total " +
+              std::to_wstring(g.servers.size()));
+}
+
+// Starts one ping job for the given snapshot. indices maps each result back to
+// its row in g.servers; empty means the whole list in order.
+void StartPing(std::vector<Server> servers, std::vector<int> indices) {
+    g.pinging = true;
+    UpdateBusy();
+    SetStatus(L"Pinging...");
+    HWND hwnd = g.hwnd;
+    g.pingWorker = std::thread([hwnd, servers = std::move(servers), indices = std::move(indices)]() {
+        auto* result = new PingResult;
+        result->ms = PingServers(servers, kPingTimeoutMs);
+        result->indices = indices;
+        PostMessageW(hwnd, kMsgPingDone, 0, reinterpret_cast<LPARAM>(result));
+    });
 }
 
 void OnPing() {
@@ -301,18 +481,7 @@ void OnPing() {
         SetStatus(L"No servers to ping");
         return;
     }
-    g.pinging = true;
-    UpdateBusy();
-    SetStatus(L"Pinging...");
-
-    HWND hwnd = g.hwnd;
-    // Snapshot: the worker only reads its own copy, no sharing with the UI thread.
-    std::vector<Server> servers = g.servers;
-    g.pingWorker = std::thread([hwnd, servers = std::move(servers)]() {
-        auto* result = new PingResult;
-        result->ms = PingServers(servers, kPingTimeoutMs);
-        PostMessageW(hwnd, kMsgPingDone, 0, reinterpret_cast<LPARAM>(result));
-    });
+    StartPing(g.servers, {});
 }
 
 // Right-click "Ping" probes only the clicked server and writes the result
@@ -320,18 +489,20 @@ void OnPing() {
 void OnPingAt(int index) {
     if (g.fetching || g.pinging) return;
     if (index < 0 || index >= static_cast<int>(g.servers.size())) return;
-    g.pinging = true;
-    UpdateBusy();
-    SetStatus(L"Pinging...");
+    StartPing({g.servers[index]}, {index});
+}
 
-    HWND hwnd = g.hwnd;
-    Server server = g.servers[index];
-    g.pingWorker = std::thread([hwnd, server = std::move(server), index]() {
-        auto* result = new PingResult;
-        result->index = index;
-        result->ms = PingServers({server}, kPingTimeoutMs);
-        PostMessageW(hwnd, kMsgPingDone, 0, reinterpret_cast<LPARAM>(result));
-    });
+void OnPingSub(int subId) {
+    if (g.fetching || g.pinging) return;
+    std::vector<Server> servers;
+    std::vector<int> indices;
+    for (size_t i = 0; i < g.servers.size(); ++i) {
+        if (g.servers[i].sub != subId) continue;
+        servers.push_back(g.servers[i]);
+        indices.push_back(static_cast<int>(i));
+    }
+    if (servers.empty()) return;
+    StartPing(std::move(servers), std::move(indices));
 }
 
 // Runs on the UI thread once every probe has finished. Results are written
@@ -341,26 +512,28 @@ void OnPingDone(PingResult* raw) {
     if (g.pingWorker.joinable()) g.pingWorker.join();
     g.pinging = false;
     UpdateBusy();
-    if (result->index >= 0) {
-        if (result->index >= static_cast<int>(g.servers.size()) || result->ms.size() != 1) return;
-        int ms = result->ms[0];
-        g.servers[result->index].ping = ms;
-        std::wstring text = PingText(ms);
-        ListView_SetItemText(g.list, result->index, 3, text.data());
-        SetStatus(L"Ping: " + text);
-        return;
+    if (result->indices.empty()) {
+        if (result->ms.size() != g.servers.size()) return;
+        result->indices.resize(g.servers.size());
+        for (size_t i = 0; i < g.servers.size(); ++i) result->indices[i] = static_cast<int>(i);
     }
-    if (result->ms.size() != g.servers.size()) return;
+    if (result->indices.size() != result->ms.size()) return;
 
     int reachable = 0;
-    for (size_t i = 0; i < g.servers.size(); ++i) {
-        g.servers[i].ping = result->ms[i];
-        if (result->ms[i] > 0) ++reachable;
-        std::wstring text = PingText(result->ms[i]);
-        ListView_SetItemText(g.list, static_cast<int>(i), 3, text.data());
+    for (size_t k = 0; k < result->indices.size(); ++k) {
+        int index = result->indices[k];
+        if (index < 0 || index >= static_cast<int>(g.servers.size())) continue;
+        g.servers[index].ping = result->ms[k];
+        if (result->ms[k] > 0) ++reachable;
+        std::wstring text = PingText(result->ms[k]);
+        ListView_SetItemText(g.list, index, 3, text.data());
     }
-    SetStatus(L"Ping: " + std::to_wstring(reachable) + L" of " + std::to_wstring(g.servers.size()) +
-              L" reachable");
+    if (result->indices.size() == 1) {
+        SetStatus(L"Ping: " + PingText(result->ms[0]));
+        return;
+    }
+    SetStatus(L"Ping: " + std::to_wstring(reachable) + L" of " +
+              std::to_wstring(result->indices.size()) + L" reachable");
 }
 
 void OnToggle() {
@@ -415,13 +588,15 @@ void OnDeleteAt(int index) {
 
     bool wasActive = index == g.active;
     bool wasRunning = g.running;
+    int subId = g.servers[index].sub;
     g.servers.erase(g.servers.begin() + index);
     if (index < g.active)
         --g.active;
     else if (wasActive && g.active >= static_cast<int>(g.servers.size()))
         g.active = static_cast<int>(g.servers.size()) - 1;
+    DropEmptySubscription(subId);
 
-    SaveState(g.servers, g.active, g.settings);
+    SaveState(g.subs, g.servers, g.active, g.settings);
     PopulateList();
     if (wasActive && wasRunning) {
         if (g.active < 0) {
@@ -433,6 +608,115 @@ void OnDeleteAt(int index) {
     } else {
         SetStatus(L"Deleted, total " + std::to_wstring(g.servers.size()));
     }
+}
+
+// Deleting a subscription removes all of its servers at once; the active
+// server falls back to the nearest remaining row unless it belonged elsewhere.
+void OnDeleteSubscription(int subId) {
+    if (g.fetching || g.pinging) return;
+    auto it = std::find_if(g.subs.begin(), g.subs.end(), [&](const Subscription& sub) { return sub.id == subId; });
+    if (it == g.subs.end()) return;
+    std::wstring title = Utf8ToWide(it->title);
+    int count = 0;
+    for (const Server& s : g.servers)
+        if (s.sub == subId) ++count;
+    std::wstring prompt = L"Delete subscription \"" + title + L"\" and " + std::to_wstring(count) +
+                          (count == 1 ? L" server?" : L" servers?");
+    if (MessageBoxW(g.hwnd, prompt.c_str(), L"32tun", MB_ICONQUESTION | MB_YESNO) != IDYES) return;
+
+    bool hadActive = g.active >= 0 && g.active < static_cast<int>(g.servers.size());
+    int oldActive = g.active;
+    std::string oldLink = hadActive ? g.servers[g.active].link : std::string();
+    bool wasRunning = g.running;
+
+    g.servers.erase(std::remove_if(g.servers.begin(), g.servers.end(),
+                                   [&](const Server& s) { return s.sub == subId; }),
+                    g.servers.end());
+    g.subs.erase(std::remove_if(g.subs.begin(), g.subs.end(), [&](const Subscription& sub) { return sub.id == subId; }),
+                 g.subs.end());
+
+    int newActive = -1;
+    if (hadActive) {
+        for (size_t i = 0; i < g.servers.size(); ++i) {
+            if (g.servers[i].link == oldLink) {
+                newActive = static_cast<int>(i);
+                break;
+            }
+        }
+        if (newActive < 0 && !g.servers.empty())
+            newActive = std::min(oldActive, static_cast<int>(g.servers.size()) - 1);
+    }
+    g.active = newActive;
+    std::string newLink = g.active >= 0 ? g.servers[g.active].link : std::string();
+
+    SaveState(g.subs, g.servers, g.active, g.settings);
+    PopulateList();
+    if (wasRunning && oldLink != newLink) {
+        if (g.active < 0) {
+            StopCore();
+            SetStatus(L"Disconnected");
+        } else {
+            StartCore();
+        }
+    } else {
+        SetStatus(L"Deleted subscription \"" + title + L"\"");
+    }
+}
+
+// Context menu for a subscription group header, opened at screen point pt.
+void OnGroupContext(int subId, POINT pt) {
+    if (!FindSubscription(subId)) return;
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING, kGroupRefresh, L"Refresh");
+    AppendMenuW(menu, MF_STRING, kGroupCopyUrl, L"Copy URL");
+    AppendMenuW(menu, MF_STRING, kGroupPing, L"Ping");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kGroupDelete, L"Delete");
+    bool busy = g.fetching || g.pinging;
+    if (busy) {
+        EnableMenuItem(menu, kGroupRefresh, MF_GRAYED);
+        EnableMenuItem(menu, kGroupPing, MF_GRAYED);
+        EnableMenuItem(menu, kGroupDelete, MF_GRAYED);
+    }
+    const Subscription* sub = FindSubscription(subId);
+    if (!sub || sub->url.empty()) {
+        EnableMenuItem(menu, kGroupRefresh, MF_GRAYED);
+        EnableMenuItem(menu, kGroupCopyUrl, MF_GRAYED);
+    }
+
+    int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, g.hwnd, nullptr);
+    DestroyMenu(menu);
+    if (cmd == kGroupRefresh) {
+        OnRefresh(subId);
+    } else if (cmd == kGroupCopyUrl) {
+        const Subscription* current = FindSubscription(subId);
+        if (!current || current->url.empty()) return;
+        SetStatus(CopyToClipboard(Utf8ToWide(current->url)) ? L"URL copied" : L"Clipboard is busy");
+    } else if (cmd == kGroupPing) {
+        OnPingSub(subId);
+    } else if (cmd == kGroupDelete) {
+        OnDeleteSubscription(subId);
+    }
+}
+
+// The list draws group headers itself and does not forward right-clicks on
+// them as WM_CONTEXTMENU, so catch the button up before the list consumes it.
+LRESULT CALLBACK ListSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR) {
+    if (msg == WM_RBUTTONUP) {
+        POINT pt{};
+        GetCursorPos(&pt);
+        POINT client = pt;
+        ScreenToClient(hwnd, &client);
+        LVHITTESTINFO hit{};
+        hit.pt = client;
+        if (SendMessageW(hwnd, LVM_SUBITEMHITTEST, static_cast<WPARAM>(-1), reinterpret_cast<LPARAM>(&hit)) != -1 &&
+            (hit.flags & LVHT_EX_GROUP_HEADER)) {
+            int groupId = FindSubscription(hit.iItem) ? hit.iItem : hit.iGroup;
+            OnGroupContext(groupId, pt);
+            return 0;
+        }
+    }
+    return DefSubclassProc(hwnd, msg, wParam, lParam);
 }
 
 // Right-click (or the context-menu key) on the server list. Selecting the row
@@ -451,7 +735,8 @@ void OnListContext(LPARAM lParam) {
         ScreenToClient(g.list, &client);
         LVHITTESTINFO hit{};
         hit.pt = client;
-        index = ListView_SubItemHitTest(g.list, &hit);
+        ListView_HitTest(g.list, &hit);
+        index = hit.iItem;
     }
     if (index < 0 || index >= static_cast<int>(g.servers.size())) return;
 
@@ -500,7 +785,7 @@ void OnClose() {
     if (g.worker.joinable()) g.worker.join();
     if (g.pingWorker.joinable()) g.pingWorker.join();
     StopCore();
-    SaveState(g.servers, g.active, g.settings);
+    SaveState(g.subs, g.servers, g.active, g.settings);
     DestroyWindow(g.hwnd);
 }
 
@@ -543,6 +828,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             // Full-row selection looks better with the comctl32 v6 manifest;
             // columns are fixed because the window is not resizable.
             ListView_SetExtendedListViewStyle(g.list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+            ListView_EnableGroupView(g.list, TRUE);
+            SetWindowSubclass(g.list, ListSubclassProc, 1, 0);
             const wchar_t* headers[] = {L"Server", L"Type", L"Address", L"Ping"};
             int widths[] = {240, 60, 150, 75};
             for (int i = 0; i < 4; ++i) {
@@ -556,7 +843,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             // Undo a proxy left over from a killed previous run before loading
             // the saved settings, and sanitise old configs that had both modes on.
             RecoverSystemProxy();
-            LoadState(g.servers, g.active, g.settings);
+            LoadState(g.subs, g.servers, g.active, g.settings);
+            for (const Subscription& sub : g.subs) g.nextSubId = std::max(g.nextSubId, sub.id + 1);
             if (g.settings.tun) g.settings.sysProxy = false;
             SyncModeControls();
             PopulateList();
@@ -582,7 +870,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 g.settings.tun = SendMessageW(g.tunChk, BM_GETCHECK, 0, 0) == BST_CHECKED;
                 if (g.settings.tun) g.settings.sysProxy = false;
                 SyncModeControls();
-                SaveState(g.servers, g.active, g.settings);
+                SaveState(g.subs, g.servers, g.active, g.settings);
                 if (g.running) StartCore();
             } else if (id == kIdSysProxy) {
                 if (g.settings.tun) {
@@ -590,7 +878,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     return 0;
                 }
                 g.settings.sysProxy = SendMessageW(g.proxyChk, BM_GETCHECK, 0, 0) == BST_CHECKED;
-                SaveState(g.servers, g.active, g.settings);
+                SaveState(g.subs, g.servers, g.active, g.settings);
                 if (g.running) {
                     if (g.settings.sysProxy) {
                         if (!EnableSystemProxy()) SetStatus(L"Failed to enable system proxy");

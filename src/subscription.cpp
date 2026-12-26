@@ -196,6 +196,51 @@ std::wstring NetworkError() {
     return L"Network error " + std::to_wstring(GetLastError());
 }
 
+std::wstring TrimWide(const std::wstring& s) {
+    size_t a = s.find_first_not_of(L" \t\r\n");
+    if (a == std::wstring::npos) return {};
+    size_t b = s.find_last_not_of(L" \t\r\n");
+    return s.substr(a, b - a + 1);
+}
+
+std::wstring QueryHeader(HINTERNET request, const wchar_t* name) {
+    DWORD len = 0;
+    WinHttpQueryHeaders(request, WINHTTP_QUERY_CUSTOM, name, WINHTTP_NO_OUTPUT_BUFFER, &len, WINHTTP_NO_HEADER_INDEX);
+    if (len == 0) return {};
+    std::wstring value(len / sizeof(wchar_t), L'\0');
+    if (!WinHttpQueryHeaders(request, WINHTTP_QUERY_CUSTOM, name, value.data(), &len, WINHTTP_NO_HEADER_INDEX)) return {};
+    while (!value.empty() && value.back() == L'\0') value.pop_back();
+    return value;
+}
+
+// Panels usually send profile-title as "base64:<utf-8>", but plain text and
+// profile-description (often plain UTF-8) are common too.
+std::string DecodeProfileHeader(const std::wstring& raw) {
+    std::wstring value = TrimWide(raw);
+    if (value.empty()) return {};
+    if (value.rfind(L"base64:", 0) == 0) {
+        std::string decoded;
+        std::string encoded = Utf8FromWide(TrimWide(value.substr(7)));
+        if (Base64Decode(encoded, decoded)) return Trim(decoded);
+    }
+    return Utf8FromWide(value);
+}
+
+std::string DispositionFilename(const std::wstring& raw) {
+    const std::wstring key = L"filename=";
+    size_t pos = raw.find(key);
+    if (pos == std::wstring::npos) return {};
+    std::wstring name = TrimWide(raw.substr(pos + key.size()));
+    if (!name.empty() && name[0] == L'"') {
+        auto end = name.find(L'"', 1);
+        name = end == std::wstring::npos ? name.substr(1) : name.substr(1, end - 1);
+    } else {
+        auto semi = name.find(L';');
+        if (semi != std::wstring::npos) name = TrimWide(name.substr(0, semi));
+    }
+    return Utf8FromWide(TrimWide(name));
+}
+
 } // namespace
 
 std::wstring Utf8ToWide(const std::string& s) {
@@ -205,6 +250,15 @@ std::wstring Utf8ToWide(const std::string& s) {
     std::wstring w(static_cast<size_t>(n), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
     return w;
+}
+
+std::string Utf8FromWide(const std::wstring& s) {
+    if (s.empty()) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string out(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n, nullptr, nullptr);
+    return out;
 }
 
 // Supported share-link formats: vless://, trojan://, ss:// (SIP002 and the
@@ -408,8 +462,10 @@ std::vector<Server> ParseSubscription(const std::string& body) {
 
 // Blocking GET; the caller runs it on a worker thread. Returns an empty string
 // on success, otherwise a user-facing error.
-std::wstring FetchUrl(const std::wstring& url, std::string& body) {
+std::wstring FetchUrl(const std::wstring& url, std::string& body, std::string& title, std::string& description) {
     body.clear();
+    title.clear();
+    description.clear();
     URL_COMPONENTS uc{};
     uc.dwStructSize = sizeof(uc);
     wchar_t host[256] = {};
@@ -461,6 +517,10 @@ std::wstring FetchUrl(const std::wstring& url, std::string& body) {
             } else if (status != 200) {
                 error = L"Server returned HTTP " + std::to_wstring(status);
             } else {
+                title = DecodeProfileHeader(QueryHeader(request, L"profile-title"));
+                description = DecodeProfileHeader(QueryHeader(request, L"profile-description"));
+                if (title.empty()) title = DispositionFilename(QueryHeader(request, L"Content-Disposition"));
+                if (title.empty()) title = Utf8FromWide(host);
                 for (;;) {
                     DWORD available = 0;
                     if (!WinHttpQueryDataAvailable(request, &available)) {

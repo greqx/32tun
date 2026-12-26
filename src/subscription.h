@@ -31,11 +31,22 @@ struct Server {
     int alterId = 0;
 
     int ping = 0; // ms from the last Ping click, -1 timeout, 0 not measured; not persisted
+    int sub = 0;  // id of the subscription this server came from
+};
+
+// One subscription added with Add. url is normalized (https:// prepended) and
+// all strings are UTF-8; title/description come from the panel headers.
+struct Subscription {
+    int id = 0;
+    std::string url;
+    std::string title;
+    std::string description;
 };
 
 // Metadata only; BuildOutbound needs the parsed fields to emit json.
 bool ParseLink(const std::string& link, Server& out);
 std::string BuildOutbound(const Server& s, const std::string& tag);
 std::vector<Server> ParseSubscription(const std::string& body);
-std::wstring FetchUrl(const std::wstring& url, std::string& body);
+std::wstring FetchUrl(const std::wstring& url, std::string& body, std::string& title, std::string& description);
 std::wstring Utf8ToWide(const std::string& s);
+std::string Utf8FromWide(const std::wstring& s);

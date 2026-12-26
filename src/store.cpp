@@ -4,6 +4,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -58,14 +59,17 @@ std::wstring StatePath(const wchar_t* file) {
 
 // Missing config is normal on first run. Unparseable server lines are skipped;
 // settings are still read even when the list ends up empty. A saved active
-// index outside the list falls back to the first server.
-bool LoadState(std::vector<Server>& servers, int& active, Settings& settings) {
+// index outside the list falls back to the first server. Old configs only have
+// "server=<hex>" lines; those get a synthetic "Saved servers" subscription.
+bool LoadState(std::vector<Subscription>& subs, std::vector<Server>& servers, int& active, Settings& settings) {
+    subs.clear();
     servers.clear();
     active = -1;
     settings = Settings{};
     std::ifstream in(std::filesystem::path(StatePath(L"config")), std::ios::binary);
     if (!in) return false;
 
+    bool legacy = false;
     std::string line;
     int savedActive = -1;
     while (std::getline(in, line)) {
@@ -80,11 +84,56 @@ bool LoadState(std::vector<Server>& servers, int& active, Settings& settings) {
             settings.tun = val == "1";
         } else if (key == "sysproxy") {
             settings.sysProxy = val == "1";
+        } else if (key == "sub") {
+            std::vector<std::string> parts;
+            size_t pos = 0;
+            while (true) {
+                auto bar = val.find('|', pos);
+                if (bar == std::string::npos) {
+                    parts.push_back(val.substr(pos));
+                    break;
+                }
+                parts.push_back(val.substr(pos, bar - pos));
+                pos = bar + 1;
+            }
+            if (parts.size() < 4) continue;
+            Subscription sub;
+            sub.id = std::atoi(parts[0].c_str());
+            if (sub.id <= 0) continue;
+            sub.url = HexDecode(parts[1]);
+            sub.title = HexDecode(parts[2]);
+            sub.description = HexDecode(parts[3]);
+            if (sub.title.empty()) sub.title = sub.url;
+            subs.push_back(std::move(sub));
         } else if (key == "server") {
             Server s;
-            if (ParseLink(HexDecode(val), s)) servers.push_back(std::move(s));
+            auto bar = val.find('|');
+            int subId = 1;
+            std::string linkHex = val;
+            if (bar == std::string::npos) {
+                legacy = true;
+            } else {
+                subId = std::atoi(val.substr(0, bar).c_str());
+                linkHex = val.substr(bar + 1);
+            }
+            if (!ParseLink(HexDecode(linkHex), s)) continue;
+            s.sub = subId;
+            servers.push_back(std::move(s));
         }
     }
+    if (legacy && std::none_of(subs.begin(), subs.end(), [](const Subscription& s) { return s.id == 1; })) {
+        Subscription saved;
+        saved.id = 1;
+        saved.title = "Saved servers";
+        subs.insert(subs.begin(), std::move(saved));
+    }
+    // Drop servers whose subscription record is missing so every row has a group.
+    servers.erase(std::remove_if(servers.begin(), servers.end(),
+                                 [&](const Server& s) {
+                                     return std::none_of(subs.begin(), subs.end(),
+                                                         [&](const Subscription& sub) { return sub.id == s.sub; });
+                                 }),
+                  servers.end());
     if (!servers.empty() && savedActive >= 0 && savedActive < static_cast<int>(servers.size())) active = savedActive;
     if (!servers.empty() && active < 0) active = 0;
     return !servers.empty();
@@ -92,11 +141,16 @@ bool LoadState(std::vector<Server>& servers, int& active, Settings& settings) {
 
 // The whole file is rewritten on every change; it is tiny and this avoids
 // partial-update bugs.
-void SaveState(const std::vector<Server>& servers, int active, const Settings& settings) {
+void SaveState(const std::vector<Subscription>& subs, const std::vector<Server>& servers, int active,
+               const Settings& settings) {
     std::ofstream out(std::filesystem::path(StatePath(L"config")), std::ios::binary | std::ios::trunc);
     if (!out) return;
     out << "active=" << active << "\n";
     out << "tun=" << (settings.tun ? 1 : 0) << "\n";
     out << "sysproxy=" << (settings.sysProxy ? 1 : 0) << "\n";
-    for (const Server& s : servers) out << "server=" << HexEncode(s.link) << "\n";
+    for (const Subscription& sub : subs) {
+        out << "sub=" << sub.id << "|" << HexEncode(sub.url) << "|" << HexEncode(sub.title) << "|"
+            << HexEncode(sub.description) << "\n";
+    }
+    for (const Server& s : servers) out << "server=" << s.sub << "|" << HexEncode(s.link) << "\n";
 }
