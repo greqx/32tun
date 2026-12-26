@@ -7,6 +7,7 @@
 #include <shellapi.h>
 
 #include <algorithm>
+#include <cstring>
 #include <cwchar>
 #include <memory>
 #include <string>
@@ -36,6 +37,15 @@ enum : int {
     kIdSysProxy,
 };
 
+// Context menu commands, returned by TrackPopupMenu rather than WM_COMMAND.
+enum : int {
+    kMenuConnect = 1,
+    kMenuPing,
+    kMenuCopyLink,
+    kMenuCopyAddress,
+    kMenuDelete,
+};
+
 // kMsgFetchDone and kMsgPingDone carry heap results from the fetch and ping
 // workers; the UI thread takes ownership and deletes them. kMsgAutoConnect is
 // posted after WM_CREATE in the elevated relaunch (--connect), when the window
@@ -55,6 +65,7 @@ struct FetchResult {
 
 struct PingResult {
     std::vector<int> ms;
+    int index = -1; // -1 for the Ping button (all servers), otherwise one row
 };
 
 // Single window, so all UI state lives in one global. settings mirrors the
@@ -77,6 +88,7 @@ struct App {
     bool pinging = false;
     bool running = false;
     bool closing = false;
+    bool suppressSelect = false; // right-click highlights a row without switching to it
     std::thread worker;
     std::thread pingWorker;
     Core core;
@@ -303,6 +315,25 @@ void OnPing() {
     });
 }
 
+// Right-click "Ping" probes only the clicked server and writes the result
+// back to the same row.
+void OnPingAt(int index) {
+    if (g.fetching || g.pinging) return;
+    if (index < 0 || index >= static_cast<int>(g.servers.size())) return;
+    g.pinging = true;
+    UpdateBusy();
+    SetStatus(L"Pinging...");
+
+    HWND hwnd = g.hwnd;
+    Server server = g.servers[index];
+    g.pingWorker = std::thread([hwnd, server = std::move(server), index]() {
+        auto* result = new PingResult;
+        result->index = index;
+        result->ms = PingServers({server}, kPingTimeoutMs);
+        PostMessageW(hwnd, kMsgPingDone, 0, reinterpret_cast<LPARAM>(result));
+    });
+}
+
 // Runs on the UI thread once every probe has finished. Results are written
 // straight into column 3; servers keep them only until the next restart.
 void OnPingDone(PingResult* raw) {
@@ -310,6 +341,15 @@ void OnPingDone(PingResult* raw) {
     if (g.pingWorker.joinable()) g.pingWorker.join();
     g.pinging = false;
     UpdateBusy();
+    if (result->index >= 0) {
+        if (result->index >= static_cast<int>(g.servers.size()) || result->ms.size() != 1) return;
+        int ms = result->ms[0];
+        g.servers[result->index].ping = ms;
+        std::wstring text = PingText(ms);
+        ListView_SetItemText(g.list, result->index, 3, text.data());
+        SetStatus(L"Ping: " + text);
+        return;
+    }
     if (result->ms.size() != g.servers.size()) return;
 
     int reachable = 0;
@@ -336,6 +376,121 @@ void OnToggle() {
         return;
     }
     StartCore();
+}
+
+void OnConnectAt(int index) {
+    if (g.fetching || g.pinging) return;
+    if (index < 0 || index >= static_cast<int>(g.servers.size())) return;
+    if (index != g.active) ApplySelection(index);
+    if (!g.running) StartCore();
+}
+
+bool CopyToClipboard(const std::wstring& text) {
+    if (!OpenClipboard(g.hwnd)) return false;
+    EmptyClipboard();
+    bool ok = false;
+    SIZE_T bytes = (text.size() + 1) * sizeof(wchar_t);
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (mem) {
+        void* dst = GlobalLock(mem);
+        if (dst) {
+            std::memcpy(dst, text.c_str(), bytes);
+            GlobalUnlock(mem);
+            ok = SetClipboardData(CF_UNICODETEXT, mem) != nullptr;
+        }
+        if (!ok) GlobalFree(mem);
+    }
+    CloseClipboard();
+    return ok;
+}
+
+// Deleting the active server shifts the selection to the next one (or the last
+// remaining row), so a running core is restarted with the new default.
+void OnDeleteAt(int index) {
+    if (g.fetching || g.pinging) return;
+    if (index < 0 || index >= static_cast<int>(g.servers.size())) return;
+    std::wstring name = Utf8ToWide(g.servers[index].name);
+    std::wstring prompt = L"Delete \"" + name + L"\"?";
+    if (MessageBoxW(g.hwnd, prompt.c_str(), L"32tun", MB_ICONQUESTION | MB_YESNO) != IDYES) return;
+
+    bool wasActive = index == g.active;
+    bool wasRunning = g.running;
+    g.servers.erase(g.servers.begin() + index);
+    if (index < g.active)
+        --g.active;
+    else if (wasActive && g.active >= static_cast<int>(g.servers.size()))
+        g.active = static_cast<int>(g.servers.size()) - 1;
+
+    SaveState(g.servers, g.active, g.settings);
+    PopulateList();
+    if (wasActive && wasRunning) {
+        if (g.active < 0) {
+            StopCore();
+            SetStatus(L"Disconnected");
+        } else {
+            StartCore();
+        }
+    } else {
+        SetStatus(L"Deleted, total " + std::to_wstring(g.servers.size()));
+    }
+}
+
+// Right-click (or the context-menu key) on the server list. Selecting the row
+// under the cursor must not switch the active server on its own; only the
+// Connect command does that.
+void OnListContext(LPARAM lParam) {
+    POINT pt{};
+    int index = -1;
+    if (lParam == -1) {
+        GetCursorPos(&pt);
+        index = ListView_GetNextItem(g.list, -1, LVNI_SELECTED);
+    } else {
+        pt.x = static_cast<short>(LOWORD(lParam));
+        pt.y = static_cast<short>(HIWORD(lParam));
+        POINT client = pt;
+        ScreenToClient(g.list, &client);
+        LVHITTESTINFO hit{};
+        hit.pt = client;
+        index = ListView_SubItemHitTest(g.list, &hit);
+    }
+    if (index < 0 || index >= static_cast<int>(g.servers.size())) return;
+
+    if (index != g.active) {
+        g.suppressSelect = true;
+        ListView_SetItemState(g.list, index, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        g.suppressSelect = false;
+    }
+
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING, kMenuConnect, L"Connect");
+    AppendMenuW(menu, MF_STRING, kMenuPing, L"Ping");
+    AppendMenuW(menu, MF_STRING, kMenuCopyLink, L"Copy link");
+    AppendMenuW(menu, MF_STRING, kMenuCopyAddress, L"Copy address");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kMenuDelete, L"Delete");
+    SetMenuDefaultItem(menu, kMenuConnect, FALSE);
+    if (g.fetching || g.pinging) {
+        EnableMenuItem(menu, kMenuConnect, MF_GRAYED);
+        EnableMenuItem(menu, kMenuPing, MF_GRAYED);
+        EnableMenuItem(menu, kMenuDelete, MF_GRAYED);
+    }
+
+    int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, g.hwnd, nullptr);
+    DestroyMenu(menu);
+
+    const Server& s = g.servers[index];
+    if (cmd == kMenuConnect) {
+        OnConnectAt(index);
+    } else if (cmd == kMenuPing) {
+        OnPingAt(index);
+    } else if (cmd == kMenuCopyLink) {
+        SetStatus(CopyToClipboard(Utf8ToWide(s.link)) ? L"Link copied" : L"Clipboard is busy");
+    } else if (cmd == kMenuCopyAddress) {
+        std::wstring addr = Utf8ToWide(s.host) + L":" + std::to_wstring(s.port);
+        SetStatus(CopyToClipboard(addr) ? L"Address copied" : L"Clipboard is busy");
+    } else if (cmd == kMenuDelete) {
+        OnDeleteAt(index);
+    }
 }
 
 // Join the worker before DestroyWindow: it posts to g.hwnd when done, and the
@@ -452,12 +607,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             auto* hdr = reinterpret_cast<NMHDR*>(lParam);
             if (hdr->hwndFrom == g.list && hdr->code == LVN_ITEMCHANGED) {
                 auto* nmlv = reinterpret_cast<NMLISTVIEW*>(lParam);
-                if ((nmlv->uChanged & LVIF_STATE) && (nmlv->uNewState & LVIS_SELECTED) &&
+                if (!g.suppressSelect && (nmlv->uChanged & LVIF_STATE) && (nmlv->uNewState & LVIS_SELECTED) &&
                     !(nmlv->uOldState & LVIS_SELECTED))
                     ApplySelection(nmlv->iItem);
             }
             return 0;
         }
+        case WM_CONTEXTMENU:
+            if (reinterpret_cast<HWND>(wParam) == g.list) OnListContext(lParam);
+            return 0;
         case kMsgFetchDone:
             OnFetchDone(reinterpret_cast<FetchResult*>(lParam));
             return 0;
