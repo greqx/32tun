@@ -12,14 +12,15 @@ LIBS := -lwinhttp -lwininet -lcomctl32 -lshell32 -ladvapi32 -lws2_32
 
 BUILD ?= build
 TARGET := $(BUILD)/32tun.exe
-SRC := src/main.cpp src/ui.cpp src/subscription.cpp src/store.cpp src/core.cpp src/proxy.cpp src/ping.cpp
+SRC := src/main.cpp src/ui.cpp src/subscription.cpp src/store.cpp src/core.cpp src/proxy.cpp src/ping.cpp \
+       src/instance.cpp
 # Objects live in obj/ so the build directory holds only the exe and core/
 OBJ := $(patsubst src/%.cpp,$(BUILD)/obj/%.o,$(SRC))
 RES := $(BUILD)/obj/app.res
 
 all: $(TARGET)
 
-$(BUILD)/obj/%.o: src/%.cpp src/subscription.h src/store.h src/core.h src/ui.h src/proxy.h src/ping.h | $(BUILD)
+$(BUILD)/obj/%.o: src/%.cpp src/subscription.h src/store.h src/core.h src/ui.h src/proxy.h src/ping.h src/instance.h | $(BUILD)
 	mkdir -p $(BUILD)/obj
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 

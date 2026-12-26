@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "core.h"
+#include "instance.h"
 #include "ping.h"
 #include "proxy.h"
 #include "store.h"
@@ -73,6 +74,7 @@ struct App {
     bool fetching = false;
     bool pinging = false;
     bool running = false;
+    bool closing = false;
     std::thread worker;
     std::thread pingWorker;
     Core core;
@@ -337,6 +339,7 @@ void OnToggle() {
 // Join the worker before DestroyWindow: it posts to g.hwnd when done, and the
 // message target must still be a valid window. StopCore also restores the proxy.
 void OnClose() {
+    g.closing = true;
     if (g.worker.joinable()) g.worker.join();
     if (g.pingWorker.joinable()) g.pingWorker.join();
     StopCore();
@@ -463,6 +466,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (g.active >= 0 && g.active < static_cast<int>(g.servers.size())) StartCore();
             return 0;
         case WM_TIMER: {
+            // A newly launched instance claims the pid file; close down so it
+            // can take over (this path also works from a non-elevated new
+            // instance while we are elevated).
+            if (!g.closing && !StillInstanceOwner()) {
+                g.closing = true;
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                return 0;
+            }
             // The core can exit without us asking (invalid server, tun failure);
             // notice it, roll the proxy back and show a status instead of a
             // button stuck on "Disconnect".
@@ -491,6 +502,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 } // namespace
 
 int RunUi(HINSTANCE instance, int showCmd) {
+    std::wstring instanceError;
+    if (!TakeSingleInstance(kWndClass, instanceError)) {
+        MessageBoxW(nullptr, instanceError.c_str(), L"32tun", MB_ICONWARNING);
+        return 1;
+    }
+
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = WndProc;
