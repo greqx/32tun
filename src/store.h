@@ -10,6 +10,11 @@
 struct Settings {
     bool tun = false;
     bool sysProxy = false;
+    int port = 2080;         // local mixed inbound, also the system proxy port
+    int pingTimeout = 2000;  // ms per TCP probe
+    std::string tunStack = "mixed"; // mixed, gvisor or system
+    bool lanDirect = true;   // keep private addresses outside the tunnel
+    bool autoConnect = false; // connect on launch when a server is selected
 };
 
 std::wstring StateDir();

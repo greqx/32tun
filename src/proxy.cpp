@@ -11,7 +11,6 @@
 #include <map>
 #include <string>
 
-#include "core.h"
 #include "store.h"
 
 namespace {
@@ -104,7 +103,7 @@ bool IsElevated() {
 // restore source and the marker "the proxy is currently ours": if the process
 // dies before restoring, RecoverSystemProxy() on the next start undoes it.
 // Strings are hex-encoded since registry data is UTF-16 and may hold anything.
-bool EnableSystemProxy() {
+bool EnableSystemProxy(int port) {
     std::wstring backup = BackupPath();
     if (GetFileAttributesW(backup.c_str()) == INVALID_FILE_ATTRIBUTES) {
         DWORD enable = 0;
@@ -122,7 +121,7 @@ bool EnableSystemProxy() {
     }
 
     // ProxyOverride <local> keeps intranet hosts and plain machine names direct
-    std::wstring proxy = L"127.0.0.1:" + std::to_wstring(Core::kProxyPort);
+    std::wstring proxy = L"127.0.0.1:" + std::to_wstring(port);
     bool ok = WriteDword(L"ProxyEnable", 1) && WriteString(L"ProxyServer", proxy) && WriteString(L"ProxyOverride", L"<local>");
     NotifyWinInet();
     return ok;

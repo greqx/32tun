@@ -4,6 +4,6 @@
 
 bool IsElevated();
 
-bool EnableSystemProxy();
+bool EnableSystemProxy(int port);
 void DisableSystemProxy();
 void RecoverSystemProxy();

@@ -84,6 +84,16 @@ bool LoadState(std::vector<Subscription>& subs, std::vector<Server>& servers, in
             settings.tun = val == "1";
         } else if (key == "sysproxy") {
             settings.sysProxy = val == "1";
+        } else if (key == "port") {
+            settings.port = std::atoi(val.c_str());
+        } else if (key == "ping_timeout") {
+            settings.pingTimeout = std::atoi(val.c_str());
+        } else if (key == "tun_stack") {
+            settings.tunStack = val;
+        } else if (key == "lan_direct") {
+            settings.lanDirect = val == "1";
+        } else if (key == "autoconnect") {
+            settings.autoConnect = val == "1";
         } else if (key == "sub") {
             std::vector<std::string> parts;
             size_t pos = 0;
@@ -127,6 +137,10 @@ bool LoadState(std::vector<Subscription>& subs, std::vector<Server>& servers, in
         saved.title = "Saved servers";
         subs.insert(subs.begin(), std::move(saved));
     }
+    // Values from an old or hand-edited config must not reach sing-box.
+    if (settings.port < 1 || settings.port > 65535) settings.port = Settings{}.port;
+    if (settings.pingTimeout < 200 || settings.pingTimeout > 10000) settings.pingTimeout = Settings{}.pingTimeout;
+    if (settings.tunStack != "gvisor" && settings.tunStack != "system") settings.tunStack = "mixed";
     // Drop servers whose subscription record is missing so every row has a group.
     servers.erase(std::remove_if(servers.begin(), servers.end(),
                                  [&](const Server& s) {
@@ -148,6 +162,11 @@ void SaveState(const std::vector<Subscription>& subs, const std::vector<Server>&
     out << "active=" << active << "\n";
     out << "tun=" << (settings.tun ? 1 : 0) << "\n";
     out << "sysproxy=" << (settings.sysProxy ? 1 : 0) << "\n";
+    out << "port=" << settings.port << "\n";
+    out << "ping_timeout=" << settings.pingTimeout << "\n";
+    out << "tun_stack=" << settings.tunStack << "\n";
+    out << "lan_direct=" << (settings.lanDirect ? 1 : 0) << "\n";
+    out << "autoconnect=" << (settings.autoConnect ? 1 : 0) << "\n";
     for (const Subscription& sub : subs) {
         out << "sub=" << sub.id << "|" << HexEncode(sub.url) << "|" << HexEncode(sub.title) << "|"
             << HexEncode(sub.description) << "\n";

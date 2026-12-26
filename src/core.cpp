@@ -43,7 +43,15 @@ std::wstring FindCoreExe() {
 //     chicken-and-egg case: that lookup cannot go through the tunnel;
 //   default_domain_resolver tells sing-box 1.12+ which resolver to use for
 //     outbound domains (older configs did not require this field).
-std::string BuildConfig(const std::vector<Server>& servers, int active, bool tun) {
+// The stack name is one of three known values; anything else falls back to the
+// default so a hand-edited config cannot break sing-box.
+std::string TunStack(const Settings& settings) {
+    if (settings.tunStack == "gvisor" || settings.tunStack == "system") return settings.tunStack;
+    return "mixed";
+}
+
+std::string BuildConfig(const std::vector<Server>& servers, int active, const Settings& settings) {
+    bool tun = settings.tun;
     std::string json;
     json += "{\n";
     json += "  \"log\": {\"level\": \"warn\"},\n";
@@ -60,12 +68,13 @@ std::string BuildConfig(const std::vector<Server>& servers, int active, bool tun
     // working while TUN is on.
     json += "  \"inbounds\": [\n";
     json += "    {\"type\": \"mixed\", \"tag\": \"mixed-in\", \"listen\": \"127.0.0.1\", \"listen_port\": " +
-            std::to_string(Core::kProxyPort) + "}";
+            std::to_string(settings.port) + "}";
     if (tun) {
         json += ",\n";
         json += "    {\"type\": \"tun\", \"tag\": \"tun-in\", \"interface_name\": \"32tun\", "
                 "\"address\": [\"172.19.0.1/30\", \"fdfe:dcba:9876::1/126\"], "
-                "\"auto_route\": true, \"strict_route\": true, \"stack\": \"mixed\"}";
+                "\"auto_route\": true, \"strict_route\": true, \"stack\": \"" +
+                TunStack(settings) + "\"}";
     }
     json += "\n  ],\n";
     // One outbound per server, then a selector that route points at. Tags are
@@ -84,13 +93,14 @@ std::string BuildConfig(const std::vector<Server>& servers, int active, bool tun
     json += "  ],\n";
     if (tun) {
         // Rule order matters: sniff first so hijack-dns can recognise DNS
-        // packets, and keep LAN traffic direct so printers/router stay reachable.
+        // packets. Private addresses go direct only when the user asked for it;
+        // otherwise the LAN is tunnelled like everything else.
         json += "  \"route\": {\n";
         json += "    \"rules\": [\n";
         json += "      {\"action\": \"sniff\"},\n";
-        json += "      {\"protocol\": \"dns\", \"action\": \"hijack-dns\"},\n";
-        json += "      {\"ip_is_private\": true, \"outbound\": \"direct\"}\n";
-        json += "    ],\n";
+        json += "      {\"protocol\": \"dns\", \"action\": \"hijack-dns\"}";
+        if (settings.lanDirect) json += ",\n      {\"ip_is_private\": true, \"outbound\": \"direct\"}";
+        json += "\n    ],\n";
         json += "    \"final\": \"proxy\",\n";
         json += "    \"auto_detect_interface\": true,\n";
         json += "    \"default_domain_resolver\": \"dns-local\"\n";
@@ -109,7 +119,7 @@ Core::~Core() {
     if (job_) CloseHandle(job_);
 }
 
-bool Core::Start(const std::vector<Server>& servers, int active, bool tun, std::wstring& error) {
+bool Core::Start(const std::vector<Server>& servers, int active, const Settings& settings, std::wstring& error) {
     Stop();
     if (active < 0 || active >= static_cast<int>(servers.size())) {
         error = L"No server selected";
@@ -127,7 +137,7 @@ bool Core::Start(const std::vector<Server>& servers, int active, bool tun, std::
     std::wstring configPath = StatePath(L"sing-box.json");
     {
         std::ofstream out(std::filesystem::path(configPath), std::ios::binary | std::ios::trunc);
-        out << BuildConfig(servers, active, tun);
+        out << BuildConfig(servers, active, settings);
         if (!out) {
             error = L"Failed to write core config";
             return false;

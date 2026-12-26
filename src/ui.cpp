@@ -24,6 +24,7 @@
 namespace {
 
 const wchar_t kWndClass[] = L"32tunMain";
+const wchar_t kSettingsClass[] = L"32tunSettings";
 
 // Child control ids, used both to create controls and to route WM_COMMAND.
 enum : int {
@@ -35,6 +36,7 @@ enum : int {
     kIdStatus,
     kIdTun,
     kIdSysProxy,
+    kIdSettings,
 };
 
 // Server context menu commands, returned by TrackPopupMenu rather than WM_COMMAND.
@@ -63,8 +65,18 @@ constexpr UINT kMsgAutoConnect = WM_APP + 2;
 constexpr UINT kMsgPingDone = WM_APP + 3;
 constexpr UINT_PTR kTimerId = 1;
 
-// TCP connect timeout for one server, same ballpark as ping's default.
-constexpr int kPingTimeoutMs = 2000;
+// Settings window ids. They live in their own range because the dialog has its
+// own WndProc and never routes anything through the main window. OK and Cancel
+// use IDOK/IDCANCEL so IsDialogMessage maps Enter and Esc onto them.
+enum : int {
+    kIdSetPort = 201,
+    kIdSetPing,
+    kIdSetStack,
+    kIdSetLan,
+    kIdSetAuto,
+    kIdSetReset,
+    kIdSetFolder,
+};
 
 struct FetchResult {
     std::wstring error;
@@ -92,6 +104,7 @@ struct App {
     HWND status = nullptr;
     HWND tunChk = nullptr;
     HWND proxyChk = nullptr;
+    HWND settingsBtn = nullptr;
 
     std::vector<Subscription> subs;
     std::vector<Server> servers;
@@ -116,6 +129,14 @@ std::wstring TrimW(const std::wstring& s) {
     if (a == std::wstring::npos) return {};
     size_t b = s.find_last_not_of(L" \t\r\n");
     return s.substr(a, b - a + 1);
+}
+
+std::wstring WindowText(HWND h) {
+    int len = GetWindowTextLengthW(h);
+    std::wstring text(static_cast<size_t>(len) + 1, L'\0');
+    GetWindowTextW(h, text.data(), len + 1);
+    text.resize(static_cast<size_t>(len));
+    return text;
 }
 
 void SetStatus(const std::wstring& text) {
@@ -236,12 +257,12 @@ void StartCore() {
         if (LaunchElevated())
             PostMessageW(g.hwnd, WM_CLOSE, 0, 0);
         else
-            SetStatus(L"Administrator rights are required for TUN mode");
+            SetStatus(L"Admin rights are required for TUN mode");
         return;
     }
 
     std::wstring error;
-    if (!g.core.Start(g.servers, g.active, g.settings.tun, error)) {
+    if (!g.core.Start(g.servers, g.active, g.settings, error)) {
         g.running = false;
         UpdateToggle();
         SetStatus(error);
@@ -250,13 +271,13 @@ void StartCore() {
     g.running = true;
     UpdateToggle();
     // System proxy is applied only after the core is up, so the port exists.
-    bool proxyOk = !g.settings.sysProxy || EnableSystemProxy();
+    bool proxyOk = !g.settings.sysProxy || EnableSystemProxy(g.settings.port);
     if (!proxyOk)
-        SetStatus(L"Connected, but system proxy failed to enable");
+        SetStatus(L"Connected, system proxy failed");
     else if (g.settings.tun)
         SetStatus(L"Connected, VPN is active");
     else
-        SetStatus(L"Connected, proxy 127.0.0.1:" + std::to_wstring(Core::kProxyPort));
+        SetStatus(L"Connected, proxy 127.0.0.1:" + std::to_wstring(g.settings.port));
 }
 
 // Changing the server while connected restarts the core with a new selector
@@ -299,11 +320,7 @@ void StartFetch(const std::wstring& url, int subId) {
 
 void OnAdd() {
     if (g.fetching || g.pinging) return;
-    int len = GetWindowTextLengthW(g.edit);
-    std::wstring url(static_cast<size_t>(len) + 1, L'\0');
-    GetWindowTextW(g.edit, url.data(), len + 1);
-    url.resize(static_cast<size_t>(len));
-    url = TrimW(url);
+    std::wstring url = TrimW(WindowText(g.edit));
     if (url.empty()) {
         SetStatus(L"Enter a subscription URL");
         return;
@@ -467,9 +484,12 @@ void StartPing(std::vector<Server> servers, std::vector<int> indices) {
     UpdateBusy();
     SetStatus(L"Pinging...");
     HWND hwnd = g.hwnd;
-    g.pingWorker = std::thread([hwnd, servers = std::move(servers), indices = std::move(indices)]() {
+    // Timeout is read on the UI thread and copied into the worker: settings can
+    // change while the probes are running.
+    int timeout = g.settings.pingTimeout;
+    g.pingWorker = std::thread([hwnd, servers = std::move(servers), indices = std::move(indices), timeout]() {
         auto* result = new PingResult;
-        result->ms = PingServers(servers, kPingTimeoutMs);
+        result->ms = PingServers(servers, timeout);
         result->indices = indices;
         PostMessageW(hwnd, kMsgPingDone, 0, reinterpret_cast<LPARAM>(result));
     });
@@ -778,10 +798,209 @@ void OnListContext(LPARAM lParam) {
     }
 }
 
+// ---- Settings window -------------------------------------------------------
+//
+// A small modal table of fixed label/control rows. Everything is created in
+// code like the rest of the UI, so no dialog resource is involved. Enter and
+// Esc work because the loop in OnSettings feeds messages through
+// IsDialogMessage, which maps them to IDOK and IDCANCEL.
+
+struct SettingsDialog {
+    HWND hwnd = nullptr;
+    HWND port = nullptr;
+    HWND ping = nullptr;
+    HWND stack = nullptr;
+    HWND lan = nullptr;
+    HWND autoConnect = nullptr;
+    bool applied = false;
+    bool restartNeeded = false;
+};
+
+SettingsDialog dlg;
+
+// Accepts only a plain integer; anything else (letters, spaces inside) fails.
+bool ParseInt(const std::wstring& text, int& out) {
+    std::wstring value = TrimW(text);
+    if (value.empty()) return false;
+    wchar_t* end = nullptr;
+    long parsed = std::wcstol(value.c_str(), &end, 10);
+    if (end == value.c_str() || *end != L'\0') return false;
+    out = static_cast<int>(parsed);
+    return true;
+}
+
+void FillSettingsControls(const Settings& s) {
+    SetWindowTextW(dlg.port, std::to_wstring(s.port).c_str());
+    SetWindowTextW(dlg.ping, std::to_wstring(s.pingTimeout).c_str());
+    int stack = s.tunStack == "gvisor" ? 1 : s.tunStack == "system" ? 2 : 0;
+    SendMessageW(dlg.stack, CB_SETCURSEL, stack, 0);
+    SendMessageW(dlg.lan, BM_SETCHECK, s.lanDirect ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(dlg.autoConnect, BM_SETCHECK, s.autoConnect ? BST_CHECKED : BST_UNCHECKED, 0);
+}
+
+void ApplySettingsFromDialog() {
+    int port = 0;
+    if (!ParseInt(WindowText(dlg.port), port) || port < 1 || port > 65535) {
+        MessageBoxW(dlg.hwnd, L"Port must be a number between 1 and 65535.", L"32tun", MB_ICONWARNING);
+        SetFocus(dlg.port);
+        return;
+    }
+    int ping = 0;
+    if (!ParseInt(WindowText(dlg.ping), ping) || ping < 200 || ping > 10000) {
+        MessageBoxW(dlg.hwnd, L"Ping timeout must be a number between 200 and 10000 ms.", L"32tun", MB_ICONWARNING);
+        SetFocus(dlg.ping);
+        return;
+    }
+    int stackIndex = static_cast<int>(SendMessageW(dlg.stack, CB_GETCURSEL, 0, 0));
+    std::string stack = stackIndex == 1 ? "gvisor" : stackIndex == 2 ? "system" : "mixed";
+    bool lan = SendMessageW(dlg.lan, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    bool autoConnect = SendMessageW(dlg.autoConnect, BM_GETCHECK, 0, 0) == BST_CHECKED;
+
+    // Only the values that end up in the core config force a reconnect.
+    dlg.restartNeeded = port != g.settings.port || stack != g.settings.tunStack || lan != g.settings.lanDirect;
+    g.settings.port = port;
+    g.settings.pingTimeout = ping;
+    g.settings.tunStack = stack;
+    g.settings.lanDirect = lan;
+    g.settings.autoConnect = autoConnect;
+    SaveState(g.subs, g.servers, g.active, g.settings);
+    dlg.applied = true;
+    DestroyWindow(dlg.hwnd);
+}
+
+LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_CREATE: {
+            dlg.hwnd = hwnd;
+            HFONT font = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+            auto applyFont = [&](HWND h) { SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE); };
+            auto label = [&](const wchar_t* text, int y) {
+                applyFont(CreateWindowExW(0, L"STATIC", text, WS_CHILD | WS_VISIBLE, 12, y + 4, 150, 20, hwnd, nullptr,
+                                          nullptr, nullptr));
+            };
+
+            label(L"Local port", 16);
+            label(L"Ping timeout, ms", 46);
+            label(L"TUN stack", 76);
+            dlg.port = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                       WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_NUMBER, 170, 16, 80, 24, hwnd,
+                                       reinterpret_cast<HMENU>(kIdSetPort), nullptr, nullptr);
+            dlg.ping = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                       WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_NUMBER, 170, 46, 80, 24, hwnd,
+                                       reinterpret_cast<HMENU>(kIdSetPing), nullptr, nullptr);
+            dlg.stack = CreateWindowExW(0, WC_COMBOBOXW, L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | CBS_DROPDOWNLIST,
+                                        170, 76, 140, 200, hwnd, reinterpret_cast<HMENU>(kIdSetStack), nullptr,
+                                        nullptr);
+            dlg.lan = CreateWindowExW(0, L"BUTTON", L"Keep LAN traffic direct", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+                                      12, 110, 300, 22, hwnd, reinterpret_cast<HMENU>(kIdSetLan), nullptr, nullptr);
+            dlg.autoConnect =
+                CreateWindowExW(0, L"BUTTON", L"Connect on startup", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 12, 138,
+                                300, 22, hwnd, reinterpret_cast<HMENU>(kIdSetAuto), nullptr, nullptr);
+
+            const wchar_t* stacks[] = {L"mixed", L"gvisor", L"system"};
+            for (const wchar_t* s : stacks) SendMessageW(dlg.stack, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s));
+
+            HWND buttons[] = {
+                CreateWindowExW(0, L"BUTTON", L"Defaults", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12, 196, 90, 28,
+                                hwnd, reinterpret_cast<HMENU>(kIdSetReset), nullptr, nullptr),
+                CreateWindowExW(0, L"BUTTON", L"Open folder", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 110, 196, 90,
+                                28, hwnd, reinterpret_cast<HMENU>(kIdSetFolder), nullptr, nullptr),
+                CreateWindowExW(0, L"BUTTON", L"OK", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 212, 196, 90, 28,
+                                hwnd, reinterpret_cast<HMENU>(IDOK), nullptr, nullptr),
+                CreateWindowExW(0, L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 310, 196, 90, 28,
+                                hwnd, reinterpret_cast<HMENU>(IDCANCEL), nullptr, nullptr),
+            };
+
+            applyFont(dlg.port);
+            applyFont(dlg.ping);
+            applyFont(dlg.stack);
+            applyFont(dlg.lan);
+            applyFont(dlg.autoConnect);
+            for (HWND h : buttons) applyFont(h);
+
+            FillSettingsControls(g.settings);
+            return 0;
+        }
+        case WM_COMMAND: {
+            switch (LOWORD(wParam)) {
+                case IDOK:
+                    ApplySettingsFromDialog();
+                    return 0;
+                case IDCANCEL:
+                    DestroyWindow(hwnd);
+                    return 0;
+                case kIdSetReset:
+                    FillSettingsControls(Settings{});
+                    return 0;
+                case kIdSetFolder:
+                    ShellExecuteW(nullptr, L"open", StateDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                    return 0;
+            }
+            return 0;
+        }
+        case WM_CLOSE:
+            DestroyWindow(hwnd);
+            return 0;
+        case WM_DESTROY:
+            dlg.hwnd = nullptr;
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+void OnSettings() {
+    if (dlg.hwnd) return;
+
+    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+    RECT rc{0, 0, 420, 240};
+    AdjustWindowRectEx(&rc, style, FALSE, 0);
+    int w = rc.right - rc.left;
+    int h = rc.bottom - rc.top;
+    RECT main{};
+    GetWindowRect(g.hwnd, &main);
+    int x = main.left + ((main.right - main.left) - w) / 2;
+    int y = main.top + ((main.bottom - main.top) - h) / 2;
+    HINSTANCE instance = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(g.hwnd, GWLP_HINSTANCE));
+
+    dlg.applied = false;
+    dlg.restartNeeded = false;
+    HWND hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME, kSettingsClass, L"Settings", style, x, y, w, h, g.hwnd, nullptr,
+                                instance, nullptr);
+    if (!hwnd) return;
+
+    // Modal, but the main window keeps receiving timer and worker messages
+    // through this loop; it is only disabled for input.
+    EnableWindow(g.hwnd, FALSE);
+    ShowWindow(hwnd, SW_SHOW);
+    MSG msg{};
+    while (dlg.hwnd) {
+        BOOL got = GetMessageW(&msg, nullptr, 0, 0);
+        if (got <= 0) {
+            if (got == 0) PostQuitMessage(static_cast<int>(msg.wParam));
+            break;
+        }
+        if (!IsDialogMessageW(dlg.hwnd, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    if (dlg.hwnd) DestroyWindow(dlg.hwnd);
+    EnableWindow(g.hwnd, TRUE);
+    SetForegroundWindow(g.hwnd);
+
+    if (!dlg.applied) return;
+    if (dlg.restartNeeded && g.running) {
+        StartCore();
+        return;
+    }
+    SetStatus(L"Settings saved");
+}
+
 // Join the worker before DestroyWindow: it posts to g.hwnd when done, and the
 // message target must still be a valid window. StopCore also restores the proxy.
 void OnClose() {
     g.closing = true;
+    if (dlg.hwnd) DestroyWindow(dlg.hwnd);
     if (g.worker.joinable()) g.worker.join();
     if (g.pingWorker.joinable()) g.pingWorker.join();
     StopCore();
@@ -814,7 +1033,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g.toggleBtn = CreateWindowExW(0, L"BUTTON", L"Connect", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12, 380,
                                           130, 28, hwnd, reinterpret_cast<HMENU>(kIdToggle), nullptr, nullptr);
             g.status = CreateWindowExW(0, L"STATIC", L"Disconnected", WS_CHILD | WS_VISIBLE | SS_LEFTNOWORDWRAP, 154,
-                                       386, 394, 20, hwnd, reinterpret_cast<HMENU>(kIdStatus), nullptr, nullptr);
+                                       386, 270, 20, hwnd, reinterpret_cast<HMENU>(kIdStatus), nullptr, nullptr);
+            g.settingsBtn = CreateWindowExW(0, L"BUTTON", L"Settings", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 440,
+                                            380, 108, 28, hwnd, reinterpret_cast<HMENU>(kIdSettings), nullptr,
+                                            nullptr);
 
             applyFont(g.edit);
             applyFont(g.addBtn);
@@ -824,6 +1046,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             applyFont(g.proxyChk);
             applyFont(g.toggleBtn);
             applyFont(g.status);
+            applyFont(g.settingsBtn);
 
             // Full-row selection looks better with the comctl32 v6 manifest;
             // columns are fixed because the window is not resizable.
@@ -851,9 +1074,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (!g.servers.empty()) SetStatus(L"Servers: " + std::to_wstring(g.servers.size()));
             // Watch for the core dying on its own (bad config, port busy, TUN error)
             SetTimer(hwnd, kTimerId, 500, nullptr);
-            // --connect comes from the elevated relaunch; post instead of calling
-            // StartCore here because the window is not fully created yet.
-            if (wcsstr(GetCommandLineW(), L"--connect")) PostMessageW(hwnd, kMsgAutoConnect, 0, 0);
+            // --connect comes from the elevated relaunch, autoConnect from the
+            // settings. Both are posted instead of started here because the
+            // window is not fully created yet.
+            if (wcsstr(GetCommandLineW(), L"--connect") || g.settings.autoConnect)
+                PostMessageW(hwnd, kMsgAutoConnect, 0, 0);
             return 0;
         }
         case WM_COMMAND: {
@@ -864,6 +1089,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 OnPing();
             } else if (id == kIdToggle) {
                 OnToggle();
+            } else if (id == kIdSettings) {
+                OnSettings();
             } else if (id == kIdTun) {
                 // Modes are exclusive: enabling TUN clears the system proxy option.
                 // Restarting the core applies the new mode immediately.
@@ -881,7 +1108,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 SaveState(g.subs, g.servers, g.active, g.settings);
                 if (g.running) {
                     if (g.settings.sysProxy) {
-                        if (!EnableSystemProxy()) SetStatus(L"Failed to enable system proxy");
+                        if (!EnableSystemProxy(g.settings.port)) SetStatus(L"Failed to enable system proxy");
                     } else {
                         DisableSystemProxy();
                     }
@@ -911,7 +1138,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             OnPingDone(reinterpret_cast<PingResult*>(lParam));
             return 0;
         case kMsgAutoConnect:
-            if (g.active >= 0 && g.active < static_cast<int>(g.servers.size())) StartCore();
+            if (!g.running && g.active >= 0 && g.active < static_cast<int>(g.servers.size())) StartCore();
             return 0;
         case WM_TIMER: {
             // A newly launched instance claims the pid file; close down so it
@@ -968,6 +1195,16 @@ int RunUi(HINSTANCE instance, int showCmd) {
     wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
     wc.lpszClassName = kWndClass;
     if (!RegisterClassExW(&wc)) return 1;
+
+    // Same look as the main window; only the proc and class name differ.
+    WNDCLASSEXW sc{};
+    sc.cbSize = sizeof(sc);
+    sc.lpfnWndProc = SettingsProc;
+    sc.hInstance = instance;
+    sc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    sc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+    sc.lpszClassName = kSettingsClass;
+    if (!RegisterClassExW(&sc)) return 1;
 
     // Fixed-size window: no WS_THICKFRAME, so control coordinates below never
     // have to be laid out again. The rect is the client area; AdjustWindowRectEx
