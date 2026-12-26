@@ -9,29 +9,37 @@ LDFLAGS := -mwindows -municode -static -static-libgcc -static-libstdc++ -pthread
 # winhttp: subscription fetch, wininet: system proxy refresh, advapi32: registry/token
 LIBS := -lwinhttp -lwininet -lcomctl32 -lshell32 -ladvapi32
 
-BUILD := build
+BUILD ?= build
 TARGET := $(BUILD)/32tun.exe
 SRC := src/main.cpp src/ui.cpp src/subscription.cpp src/store.cpp src/core.cpp src/proxy.cpp
-OBJ := $(patsubst src/%.cpp,$(BUILD)/%.o,$(SRC))
-RES := $(BUILD)/app.res
+# Objects live in obj/ so the build directory holds only the exe and core/
+OBJ := $(patsubst src/%.cpp,$(BUILD)/obj/%.o,$(SRC))
+RES := $(BUILD)/obj/app.res
 
 all: $(TARGET)
 
-$(BUILD)/%.o: src/%.cpp src/subscription.h src/store.h src/core.h src/ui.h src/proxy.h | $(BUILD)
+$(BUILD)/obj/%.o: src/%.cpp src/subscription.h src/store.h src/core.h src/ui.h src/proxy.h | $(BUILD)
+	mkdir -p $(BUILD)/obj
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(RES): res/app.rc res/app.manifest | $(BUILD)
+	mkdir -p $(BUILD)/obj
 	$(WINDRES) -I res $< -O coff -o $@
 
 $(TARGET): $(OBJ) $(RES)
 	$(CXX) $(OBJ) $(RES) -o $@ $(LDFLAGS) $(LIBS)
 	@# ship the core next to the exe when it has been downloaded into core/
 	@if [ -f core/sing-box.exe ]; then mkdir -p $(BUILD)/core && cp core/sing-box.exe $(BUILD)/core/; fi
+	@if [ -f core/LICENSE ]; then cp core/LICENSE $(BUILD)/core/; fi
+
+# Stripped binary with the core bundled, ready to copy to another machine.
+release:
+	$(MAKE) BUILD=build/release LDFLAGS="$(LDFLAGS) -s" all
 
 $(BUILD):
 	mkdir -p $(BUILD)
 
 clean:
-	rm -rf $(BUILD)
+	rm -rf build
 
-.PHONY: all clean
+.PHONY: all clean release
