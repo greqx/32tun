@@ -24,7 +24,7 @@ $(BUILD)/obj/%.o: src/%.cpp src/subscription.h src/store.h src/core.h src/ui.h s
 	mkdir -p $(BUILD)/obj
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(RES): res/app.rc res/app.manifest res/app.ico | $(BUILD)
+$(RES): res/app.rc res/app.manifest res/app.ico res/version.rc | $(BUILD)
 	mkdir -p $(BUILD)/obj
 	$(WINDRES) -I res $< -O coff -o $@
 
