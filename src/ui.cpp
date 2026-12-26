@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "core.h"
+#include "ping.h"
 #include "proxy.h"
 #include "store.h"
 #include "subscription.h"
@@ -24,6 +25,7 @@ const wchar_t kWndClass[] = L"32tunMain";
 enum : int {
     kIdUrl = 101,
     kIdAdd,
+    kIdPing,
     kIdList,
     kIdToggle,
     kIdStatus,
@@ -31,16 +33,25 @@ enum : int {
     kIdSysProxy,
 };
 
-// kMsgFetchDone carries a heap FetchResult from the fetch worker; the UI thread
-// takes ownership and deletes it. kMsgAutoConnect is posted after WM_CREATE in
-// the elevated relaunch (--connect), when the window is ready to start the core.
+// kMsgFetchDone and kMsgPingDone carry heap results from the fetch and ping
+// workers; the UI thread takes ownership and deletes them. kMsgAutoConnect is
+// posted after WM_CREATE in the elevated relaunch (--connect), when the window
+// is ready to start the core.
 constexpr UINT kMsgFetchDone = WM_APP + 1;
 constexpr UINT kMsgAutoConnect = WM_APP + 2;
+constexpr UINT kMsgPingDone = WM_APP + 3;
 constexpr UINT_PTR kTimerId = 1;
+
+// TCP connect timeout for one server, same ballpark as ping's default.
+constexpr int kPingTimeoutMs = 2000;
 
 struct FetchResult {
     std::wstring error;
     std::vector<Server> servers;
+};
+
+struct PingResult {
+    std::vector<int> ms;
 };
 
 // Single window, so all UI state lives in one global. settings mirrors the
@@ -50,6 +61,7 @@ struct App {
     HWND edit = nullptr;
     HWND list = nullptr;
     HWND addBtn = nullptr;
+    HWND pingBtn = nullptr;
     HWND toggleBtn = nullptr;
     HWND status = nullptr;
     HWND tunChk = nullptr;
@@ -59,8 +71,10 @@ struct App {
     int active = -1;
     Settings settings;
     bool fetching = false;
+    bool pinging = false;
     bool running = false;
     std::thread worker;
+    std::thread pingWorker;
     Core core;
 };
 
@@ -91,6 +105,11 @@ void SyncModeControls() {
     EnableWindow(g.proxyChk, !g.settings.tun);
 }
 
+std::wstring PingText(int ms) {
+    if (ms < 0) return L"timeout";
+    return std::to_wstring(ms) + L" ms";
+}
+
 // Rebuilds the whole list. LVM_INSERTITEM/LVM_SETITEMTEXT copy the strings
 // during the call, so the temporary wide strings may die right after.
 // Selecting the active row fires LVN_ITEMCHANGED, which ApplySelection ignores
@@ -110,6 +129,10 @@ void PopulateList() {
         ListView_InsertItem(g.list, &item);
         ListView_SetItemText(g.list, static_cast<int>(i), 1, type.data());
         ListView_SetItemText(g.list, static_cast<int>(i), 2, addr.data());
+        if (s.ping != 0) {
+            std::wstring ping = PingText(s.ping);
+            ListView_SetItemText(g.list, static_cast<int>(i), 3, ping.data());
+        }
     }
     if (g.active >= 0 && g.active < static_cast<int>(g.servers.size())) {
         ListView_SetItemState(g.list, g.active, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
@@ -180,8 +203,16 @@ void ApplySelection(int index) {
     if (g.running) StartCore();
 }
 
+// Input controls are off while either background job is running.
+void UpdateBusy() {
+    BOOL idle = !g.fetching && !g.pinging;
+    EnableWindow(g.edit, idle);
+    EnableWindow(g.addBtn, idle);
+    EnableWindow(g.pingBtn, idle);
+}
+
 void OnAdd() {
-    if (g.fetching) return;
+    if (g.fetching || g.pinging) return;
     int len = GetWindowTextLengthW(g.edit);
     std::wstring url(static_cast<size_t>(len) + 1, L'\0');
     GetWindowTextW(g.edit, url.data(), len + 1);
@@ -195,8 +226,7 @@ void OnAdd() {
     if (url.find(L"://") == std::wstring::npos) url = L"https://" + url;
 
     g.fetching = true;
-    EnableWindow(g.edit, FALSE);
-    EnableWindow(g.addBtn, FALSE);
+    UpdateBusy();
     SetStatus(L"Loading subscription...");
 
     // WinHTTP blocks, so the fetch runs on a worker thread and reports back by
@@ -217,8 +247,7 @@ void OnFetchDone(FetchResult* raw) {
     std::unique_ptr<FetchResult> result(raw);
     if (g.worker.joinable()) g.worker.join();
     g.fetching = false;
-    EnableWindow(g.edit, TRUE);
-    EnableWindow(g.addBtn, TRUE);
+    UpdateBusy();
 
     if (!result->error.empty()) {
         SetStatus(result->error);
@@ -250,6 +279,46 @@ void OnFetchDone(FetchResult* raw) {
     SetStatus(L"Added " + std::to_wstring(added) + L", total " + std::to_wstring(g.servers.size()));
 }
 
+void OnPing() {
+    if (g.fetching || g.pinging) return;
+    if (g.servers.empty()) {
+        SetStatus(L"No servers to ping");
+        return;
+    }
+    g.pinging = true;
+    UpdateBusy();
+    SetStatus(L"Pinging...");
+
+    HWND hwnd = g.hwnd;
+    // Snapshot: the worker only reads its own copy, no sharing with the UI thread.
+    std::vector<Server> servers = g.servers;
+    g.pingWorker = std::thread([hwnd, servers = std::move(servers)]() {
+        auto* result = new PingResult;
+        result->ms = PingServers(servers, kPingTimeoutMs);
+        PostMessageW(hwnd, kMsgPingDone, 0, reinterpret_cast<LPARAM>(result));
+    });
+}
+
+// Runs on the UI thread once every probe has finished. Results are written
+// straight into column 3; servers keep them only until the next restart.
+void OnPingDone(PingResult* raw) {
+    std::unique_ptr<PingResult> result(raw);
+    if (g.pingWorker.joinable()) g.pingWorker.join();
+    g.pinging = false;
+    UpdateBusy();
+    if (result->ms.size() != g.servers.size()) return;
+
+    int reachable = 0;
+    for (size_t i = 0; i < g.servers.size(); ++i) {
+        g.servers[i].ping = result->ms[i];
+        if (result->ms[i] > 0) ++reachable;
+        std::wstring text = PingText(result->ms[i]);
+        ListView_SetItemText(g.list, static_cast<int>(i), 3, text.data());
+    }
+    SetStatus(L"Ping: " + std::to_wstring(reachable) + L" of " + std::to_wstring(g.servers.size()) +
+              L" reachable");
+}
+
 void OnToggle() {
     if (g.running) {
         StopCore();
@@ -269,6 +338,7 @@ void OnToggle() {
 // message target must still be a valid window. StopCore also restores the proxy.
 void OnClose() {
     if (g.worker.joinable()) g.worker.join();
+    if (g.pingWorker.joinable()) g.pingWorker.join();
     StopCore();
     SaveState(g.servers, g.active, g.settings);
     DestroyWindow(g.hwnd);
@@ -282,9 +352,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             auto applyFont = [&](HWND h) { SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE); };
 
             g.edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 12, 14,
-                                     420, 24, hwnd, reinterpret_cast<HMENU>(kIdUrl), nullptr, nullptr);
-            g.addBtn = CreateWindowExW(0, L"BUTTON", L"Add", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 440, 11, 108,
+                                     310, 24, hwnd, reinterpret_cast<HMENU>(kIdUrl), nullptr, nullptr);
+            g.addBtn = CreateWindowExW(0, L"BUTTON", L"Add", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 330, 11, 100,
                                        28, hwnd, reinterpret_cast<HMENU>(kIdAdd), nullptr, nullptr);
+            g.pingBtn = CreateWindowExW(0, L"BUTTON", L"Ping", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 440, 11, 108,
+                                        28, hwnd, reinterpret_cast<HMENU>(kIdPing), nullptr, nullptr);
             g.list = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
                                      WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS |
                                          LVS_NOSORTHEADER,
@@ -301,6 +373,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
             applyFont(g.edit);
             applyFont(g.addBtn);
+            applyFont(g.pingBtn);
             applyFont(g.list);
             applyFont(g.tunChk);
             applyFont(g.proxyChk);
@@ -310,9 +383,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             // Full-row selection looks better with the comctl32 v6 manifest;
             // columns are fixed because the window is not resizable.
             ListView_SetExtendedListViewStyle(g.list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
-            const wchar_t* headers[] = {L"Server", L"Type", L"Address"};
-            int widths[] = {300, 70, 140};
-            for (int i = 0; i < 3; ++i) {
+            const wchar_t* headers[] = {L"Server", L"Type", L"Address", L"Ping"};
+            int widths[] = {240, 60, 150, 75};
+            for (int i = 0; i < 4; ++i) {
                 LVCOLUMNW col{};
                 col.mask = LVCF_TEXT | LVCF_WIDTH;
                 col.pszText = const_cast<wchar_t*>(headers[i]);
@@ -339,6 +412,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             int id = LOWORD(wParam);
             if (id == kIdAdd) {
                 OnAdd();
+            } else if (id == kIdPing) {
+                OnPing();
             } else if (id == kIdToggle) {
                 OnToggle();
             } else if (id == kIdTun) {
@@ -380,6 +455,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         case kMsgFetchDone:
             OnFetchDone(reinterpret_cast<FetchResult*>(lParam));
+            return 0;
+        case kMsgPingDone:
+            OnPingDone(reinterpret_cast<PingResult*>(lParam));
             return 0;
         case kMsgAutoConnect:
             if (g.active >= 0 && g.active < static_cast<int>(g.servers.size())) StartCore();

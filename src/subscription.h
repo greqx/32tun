@@ -27,6 +27,8 @@ struct Server {
     std::string serviceName; // grpc service; vmess links reuse "path" for it
     std::string scy = "auto"; // vmess cipher
     int alterId = 0;
+
+    int ping = 0; // ms from the last Ping click, -1 timeout, 0 not measured; not persisted
 };
 
 // Metadata only; BuildOutbound needs the parsed fields to emit json.
