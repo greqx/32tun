@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Greg
+
 #include "ping.h"
 
 // winsock2.h must come before windows.h

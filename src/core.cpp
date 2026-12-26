@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Greg
+
 #include "core.h"
 
 #include <windows.h>

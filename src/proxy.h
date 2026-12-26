@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Greg
+
 #pragma once
 
 bool IsElevated();

@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Greg
+
 #include "store.h"
 
 #include <windows.h>

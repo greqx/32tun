@@ -1,3 +1,5 @@
+// Copyright (c) 2026 Greg
+
 #include "ui.h"
 
 // Common controls (ListView) and ShellExecuteW for the UAC relaunch.
